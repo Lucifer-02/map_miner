@@ -1638,12 +1638,14 @@ def test_stagger_delay_precedes_semaphore():
                     queries={"first", "second"},
                     geo_coordinates=Point(21, 105.8),
                     zoom=18,
-                    n_semaphore=1,
+                    n_semaphore=2,
                     stagger_delay=2.0,
                 )
             )
             await asyncio.wait_for(first_running.wait(), 1)
             await asyncio.wait_for(delay_started.wait(), 1)
+            # Slot is free, yet the delayed query has not launched: the stagger
+            # sleep runs before the semaphore is taken.
             assert len(launches) == 1
             release_delay.set()
             release_first.set()
@@ -3569,3 +3571,111 @@ def test_static_cache_replace_failure_cleans_tmp_and_still_fulfills(tmp_path):
         route.fulfill.assert_awaited_once_with(response=response)
 
     asyncio.run(_run())
+
+
+def _run_scrape(**kwargs):
+    """Runs scrape_google_maps with mocked Playwright and _scrape_query_spa; returns (df, calls, pw)."""
+    calls: list[str] = []
+
+    async def spa(**kw):
+        calls.append(kw["query"])
+        return [{"name": f"P {kw['query']}", "link": f"http://maps/{kw['query']}"}]
+
+    async def run():
+        browser = make_fake_browser()
+        pw = MagicMock(return_value=MockPlaywrightContext(browser))
+        with (
+            patch("map_miner.scraper.async_playwright", pw),
+            patch("map_miner.scraper._scrape_query_spa", side_effect=spa),
+        ):
+            df = await scrape_google_maps(
+                geo_coordinates=Point(21.0, 105.8),
+                zoom=16,
+                stagger_delay=0,
+                **kwargs,
+            )
+        return df, pw
+
+    df, pw = asyncio.run(run())
+    return df, calls, pw
+
+
+@pytest.mark.parametrize(
+    ("queries", "exc"),
+    [
+        ("cafe", TypeError),
+        (b"cafe", TypeError),
+        ({"cafe", 1}, TypeError),
+        ({"  "}, ValueError),
+        ({""}, ValueError),
+    ],
+)
+def test_scrape_google_maps_rejects_invalid_queries(queries, exc):
+    pw = MagicMock()
+    with patch("map_miner.scraper.async_playwright", pw), pytest.raises(exc):
+        asyncio.run(
+            scrape_google_maps(
+                queries=queries, geo_coordinates=Point(21.0, 105.8), zoom=16
+            )
+        )
+    pw.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5])
+def test_scrape_google_maps_rejects_invalid_n_semaphore(bad):
+    pw = MagicMock()
+    with patch("map_miner.scraper.async_playwright", pw), pytest.raises(ValueError):
+        asyncio.run(
+            scrape_google_maps(
+                queries={"cafe"},
+                geo_coordinates=Point(21.0, 105.8),
+                zoom=16,
+                n_semaphore=bad,
+            )
+        )
+    pw.assert_not_called()
+
+
+def test_scrape_google_maps_dedups_list_queries_preserving_order():
+    df, calls, _ = _run_scrape(queries=["b", "a", "b"], n_semaphore=1)
+    assert calls == ["b", "a"]
+    assert df["query"].to_list() == ["b", "a"]
+
+
+def test_scrape_google_maps_empty_queries_returns_empty_frame():
+    df, calls, _ = _run_scrape(queries=set())
+    assert calls == []
+    assert df.height == 0
+
+
+def test_scrape_google_maps_warns_on_underscore_collision(caplog):
+    with caplog.at_level(logging.WARNING, logger="map_miner.scraper"):
+        df, calls, _ = _run_scrape(queries=["a_b", "a b"])
+    assert calls == ["a b", "a b"]
+    assert sorted(df["query"].to_list()) == ["a b", "a_b"]
+    warnings = [r.getMessage() for r in caplog.records if "same search" in r.message]
+    assert len(warnings) == 1
+    assert "a_b" in warnings[0] and "a b" in warnings[0]
+
+
+def test_stagger_only_applies_to_first_wave():
+    async def run():
+        with patch("map_miner.scraper.asyncio.sleep", AsyncMock()) as sleep:
+            for idx in range(5):
+                await _stagger_query_start(idx, "q", 2.0, wave_size=2)
+            return sleep.await_args_list
+
+    calls = asyncio.run(run())
+    assert [c.args[0] for c in calls] == [2.0]
+
+
+def test_scrape_google_maps_stagger_wave_uses_n_semaphore():
+    slept: list[int] = []
+
+    async def fake_stagger(idx, query, delay, *, wave_size=None):
+        if wave_size is None or 0 < idx < wave_size:
+            slept.append(idx)
+
+    with patch("map_miner.scraper._stagger_query_start", side_effect=fake_stagger):
+        _run_scrape(queries=["q0", "q1", "q2", "q3", "q4"], n_semaphore=2)
+    assert slept == [1]

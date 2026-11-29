@@ -6,7 +6,7 @@ import random
 import re
 import secrets
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -1658,9 +1658,17 @@ async def _stagger_query_start(
     idx: int,
     query: str,
     stagger_delay: tuple[float, float] | list[float] | float | None,
+    *,
+    wave_size: int | None = None,
 ) -> None:
-    """Delay later query launches before they acquire the query semaphore."""
+    """Delay later query launches before they acquire the query semaphore.
+
+    With ``wave_size``, only queries of the initial wave (``0 < idx < wave_size``)
+    are delayed; later queries wait for a semaphore slot instead.
+    """
     if stagger_delay is None or idx <= 0:
+        return
+    if wave_size is not None and idx >= wave_size:
         return
     if isinstance(stagger_delay, (tuple, list)):
         s_min, s_max = float(stagger_delay[0]), float(stagger_delay[1])
@@ -1690,7 +1698,7 @@ async def _gather_tasks[T](
 
 
 async def scrape_google_maps(
-    queries: set[str],
+    queries: Iterable[str],
     geo_coordinates: Point,
     zoom: float,
     proxy: _ProxyInput = None,
@@ -1721,7 +1729,12 @@ async def scrape_google_maps(
     """Scrapes Google Maps for places using SPA navigation.
 
     Args:
-        queries (set[str]): Search queries (e.g. {"cafe", "restaurant"}).
+        queries (Iterable[str]): Search queries (e.g. {"cafe", "restaurant"}); any
+            iterable of non-empty strings (set, list, tuple). A bare str or bytes is
+            rejected. Duplicates are removed preserving order. Underscores are replaced
+            with spaces in the search string only ("a_b" searches "a b"); result rows
+            keep the original query. If several distinct queries map to the same search
+            string, a warning is logged and all of them still run.
         geo_coordinates (Point): Center coordinates for search.
         zoom (float): Map zoom level.
         proxy (ProxySettings | Sequence[ProxySettings] | str | Sequence[str] | None, optional): Single proxy
@@ -1730,7 +1743,7 @@ async def scrape_google_maps(
             dropped via range_limit (early drop) do not count toward this limit.
         lang (str, optional): Language code for Google Maps.
         headless (bool, optional): Whether to run headless browser.
-        n_semaphore (int, optional): Maximum concurrent queries.
+        n_semaphore (int, optional): Maximum concurrent queries (integer >= 1, not bool).
         fields (Sequence[str] | set[str], optional): Selected place fields to extract.
             The original query is always included as a top-level column.
         flatten (bool, optional): Whether to flatten all fields into individual columns.
@@ -1748,7 +1761,9 @@ async def scrape_google_maps(
         preview_timeout (float | int, optional): Maximum timeout in ms (or seconds if < 1000)
             waiting for SPA place preview XHR response.
         stagger_delay (tuple[float, float] | float, optional): Delay range (min, max) in
-            seconds to stagger the initial launch of concurrent queries. Set to 0 to disable.
+            seconds to stagger the initial launch of concurrent queries. Applies only to the
+            first n_semaphore queries; later queries start as soon as a slot is free.
+            Set to 0 to disable.
         navigation_timeout (int, optional): Maximum navigation timeout in ms for pages.
         captcha_timeout (float, optional): Maximum timeout in seconds for reCAPTCHA solving.
         max_captcha_retries (int, optional): Maximum proxy rotation retries upon encountering CAPTCHA.
@@ -1772,11 +1787,45 @@ async def scrape_google_maps(
             multiple queries have one row per query, with its original string.
 
     Raises:
+        TypeError: If queries is a str/bytes or contains a non-str item.
+        ValueError: If a query is empty/whitespace, or n_semaphore is a bool,
+            not an int, or less than 1.
         RuntimeError: If Playwright cannot find the Chromium executable. Install
             it with `uv run playwright install chromium` before scraping.
     """
+    if isinstance(queries, (str, bytes)):
+        raise TypeError(
+            'queries must be an iterable of strings such as {"cafe"}, '
+            f"not a bare {type(queries).__name__}."
+        )
+    raw_queries = list(queries)
+    for item in raw_queries:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"queries must contain only str items, got {type(item).__name__}."
+            )
+        if not item.strip():
+            raise ValueError("queries must not contain empty or whitespace strings.")
+    if (
+        isinstance(n_semaphore, bool)
+        or not isinstance(n_semaphore, int)
+        or n_semaphore < 1
+    ):
+        raise ValueError(f"n_semaphore must be an integer >= 1, got {n_semaphore!r}.")
+
     results: list[dict[str, Any]] = []
-    query_list = list(queries)
+    query_list = list(dict.fromkeys(raw_queries))
+    search_groups: dict[str, list[str]] = {}
+    for item in query_list:
+        search_groups.setdefault(item.replace("_", " "), []).append(item)
+    for search_text, originals in search_groups.items():
+        if len(originals) > 1:
+            logger.warning(
+                "Queries %s map to the same search string %r after replacing "
+                "underscores; all will run.",
+                originals,
+                search_text,
+            )
     query_issues: dict[str, list[str]] = (
         {query: [] for query in query_list} if on_query_incomplete is not None else {}
     )
@@ -1818,7 +1867,7 @@ async def scrape_google_maps(
             )
 
             async def run_spa_query(idx: int, q: str) -> list[dict[str, Any]]:
-                await _stagger_query_start(idx, q, stagger_delay)
+                await _stagger_query_start(idx, q, stagger_delay, wave_size=n_semaphore)
 
                 async with query_semaphore:
                     issues = query_issues.get(q)
