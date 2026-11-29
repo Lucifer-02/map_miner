@@ -18,7 +18,6 @@ from playwright.async_api import (
 
 from map_miner.extractor import DEFAULT_RANGE_LIMIT, extract_coordinates_from_url
 from map_miner.proxy import DEFAULT_PROXY_BYPASS
-from map_miner.recaptcha_solver import RecaptchaBlockedError
 from map_miner.scraper import (
     BLOCKED_RESOURCE_TYPES,
     BLOCKED_URL_PATTERNS,
@@ -61,6 +60,14 @@ class MockPlaywrightContext:
         return None
 
 
+def _no_text_locator() -> MagicMock:
+    """Locator mock for get_by_text that matches nothing."""
+    loc = MagicMock()
+    loc.count = AsyncMock(return_value=0)
+    loc.first.is_visible = AsyncMock(return_value=False)
+    return loc
+
+
 def make_fake_browser(contexts: list | None = None) -> AsyncMock:
     browser = AsyncMock()
     browser.is_connected = MagicMock(return_value=True)
@@ -89,6 +96,9 @@ def make_mock_page(
     mock_page.is_closed = MagicMock(return_value=is_closed)
     mock_page.close = AsyncMock()
     mock_page.wait_for_selector = AsyncMock(return_value=None)
+    mock_page.get_by_text = MagicMock(
+        return_value=MagicMock(count=AsyncMock(return_value=0))
+    )
     return mock_page
 
 
@@ -117,6 +127,7 @@ def make_captcha_page() -> MagicMock:
     page = MagicMock()
     page.url = "https://www.google.com/sorry/index"
     page.locator.return_value = MagicMock(count=AsyncMock(return_value=1))
+    page.get_by_text.return_value = MagicMock(count=AsyncMock(return_value=1))
     return page
 
 
@@ -394,6 +405,8 @@ def test_spa_processed_links_only_on_successful_click():
                     ]
             return loc
 
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
+
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
 
         eval_call = 0
@@ -481,6 +494,8 @@ def test_spa_field_filtering_few_fields_without_name():
                     "https://www.google.com/maps/place/Cafe/data=!1s0x1:0x2"
                 ]
             return loc
+
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
 
         mock_page.locator = MagicMock(side_effect=mock_locator)
 
@@ -945,6 +960,8 @@ def test_spa_early_drop():
                 ]
             return loc
 
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
+
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
 
         from unittest.mock import patch
@@ -1008,6 +1025,8 @@ def test_spa_no_early_exit_on_consecutive_out_of_range():
                 loc.all.return_value = far_elements
                 loc.evaluate_all.return_value = far_urls
             return loc
+
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
 
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
 
@@ -1119,6 +1138,7 @@ def test_spa_retry_on_captcha_blocked():
         page_1.goto = AsyncMock()
         page_1.close = AsyncMock()
         page_1.is_closed = MagicMock(return_value=False)
+        page_1.get_by_text = MagicMock(return_value=_no_text_locator())
         mock_context_1.new_page = AsyncMock(return_value=page_1)
 
         page_2 = MagicMock()
@@ -1129,6 +1149,7 @@ def test_spa_retry_on_captcha_blocked():
         page_2.close = AsyncMock()
         page_2.is_closed = MagicMock(return_value=False)
         page_2.content = AsyncMock(return_value="<html></html>")
+        page_2.get_by_text = MagicMock(return_value=_no_text_locator())
         mock_context_2.new_page = AsyncMock(return_value=page_2)
 
         rotator = ProxyRotator("socks5://127.0.0.1:9050")
@@ -1137,9 +1158,7 @@ def test_spa_retry_on_captcha_blocked():
         async def mock_handle_captcha(page, context_label="", **kwargs):
             nonlocal call_count
             call_count += 1
-            if call_count == 1:
-                raise RecaptchaBlockedError("Automated queries detected")
-            return True
+            return call_count > 1
 
         with (
             patch(
@@ -1154,7 +1173,9 @@ def test_spa_retry_on_captcha_blocked():
                 "map_miner.scraper.extract_place_data",
                 return_value={"name": "Cafe Test"},
             ),
-            patch.object(rotator, "renew", wraps=rotator.renew) as spy_renew,
+            patch.object(
+                rotator, "async_renew", wraps=rotator.async_renew
+            ) as spy_renew,
         ):
             results = await _scrape_query_spa(
                 context=mock_context_1,
@@ -1280,6 +1301,8 @@ def test_scrape_query_spa_timeout_returns_partial_results():
                 ]
             return loc
 
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
+
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
 
         current_time = 1000.0
@@ -1332,6 +1355,8 @@ def test_consecutive_empty_scrolls_guard_spa(repeat_link):
                 loc.all.return_value = [element] if repeat_link else []
                 loc.evaluate_all.return_value = [far_link] if repeat_link else []
             return loc
+
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
 
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
 
@@ -2020,6 +2045,7 @@ def test_scroll_feed_uses_first_locator_and_handles_multiple_elements():
         mock_locator = MagicMock()
         mock_first = AsyncMock()
         mock_locator.first = mock_first
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
         mock_page.locator = MagicMock(return_value=mock_locator)
         mock_page.mouse = AsyncMock()
         mock_page.evaluate = AsyncMock()
@@ -2055,6 +2081,8 @@ def test_early_drop_logged_at_debug_level(caplog):
                     "https://www.google.com/maps/place/Far+Cafe/data=!1s0x2:0x2!8m2!3d21.0500!4d105.8500"
                 ]
             return loc
+
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
 
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
 
@@ -2099,32 +2127,34 @@ def test_default_spa_preview_timeout_value():
 
 
 @pytest.mark.parametrize(
-    ("matching_selector", "expected"),
+    ("matching_selector", "matching_text", "expected"),
     [
-        ("div.Q27duf", True),
-        ('text="Google Maps can\'t find"', True),
-        ('text="Không tìm thấy kết quả"', True),
-        (None, False),
+        ("div.Q27duf", None, True),
+        (None, "Google Maps can't find", True),
+        (None, "Không tìm thấy kết quả", True),
+        (None, None, False),
     ],
 )
-def test_is_no_results_page(matching_selector, expected):
+def test_is_no_results_page(matching_selector, matching_text, expected):
     """Verifies is_no_results_page detects no-result indicators or returns False when none match."""
+
+    def make_loc(matches: bool) -> AsyncMock:
+        loc = AsyncMock()
+        loc.count.return_value = 1 if matches else 0
+        loc.first.is_visible.return_value = matches
+        return loc
 
     async def _run():
         mock_page = AsyncMock()
-        mock_loc = AsyncMock()
-        mock_loc.count.return_value = 1 if expected else 0
-        mock_loc.first.is_visible.return_value = expected
 
         def mock_locator(sel):
-            if matching_selector and matching_selector in sel:
-                return mock_loc
-            other_loc = AsyncMock()
-            other_loc.count.return_value = 0
-            other_loc.first.is_visible.return_value = False
-            return other_loc
+            return make_loc(bool(matching_selector) and matching_selector in sel)
+
+        def mock_get_by_text(text):
+            return make_loc(matching_text is not None and matching_text == text)
 
         mock_page.locator = MagicMock(side_effect=mock_locator)
+        mock_page.get_by_text = MagicMock(side_effect=mock_get_by_text)
         assert await _is_no_results_page(mock_page) is expected
 
     asyncio.run(_run())
@@ -2378,6 +2408,8 @@ def test_scrape_query_spa_timeout_in_element_loop():
                 ]
             return loc
 
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
+
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
 
         current_time = 0.0
@@ -2454,6 +2486,8 @@ def test_scrape_query_spa_drains_new_links_past_far_batches(end_marker):
             loc.evaluate_all.return_value = [link.split("?")[0] for link in links]
             return loc
 
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
+
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
         mock_page.evaluate.return_value = 1000
 
@@ -2525,6 +2559,8 @@ def test_spa_post_extraction_range_filter():
                 loc.all.return_value = [el]
                 loc.evaluate_all.return_value = [url]
             return loc
+
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
 
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
 
@@ -2743,6 +2779,8 @@ def test_scrape_query_spa_fallback_rescue_from_dom():
                 loc.evaluate_all.return_value = [url]
             return loc
 
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
+
         mock_page.locator = MagicMock(side_effect=mock_feed_locator)
         mock_page.evaluate = AsyncMock(return_value=1000)
 
@@ -2880,6 +2918,7 @@ def test_scrape_query_spa_custom_guardrails():
         mock_locator = MagicMock()
         mock_locator.all = AsyncMock(return_value=[])
         mock_locator.evaluate_all = AsyncMock(return_value=[])
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
         mock_page.locator = MagicMock(return_value=mock_locator)
         # Varying heights so scroll height change check does not trigger
         mock_page.evaluate = AsyncMock(side_effect=[100, 200, 300, 400, 500])
@@ -2925,6 +2964,8 @@ def test_scrape_query_spa_custom_guardrails():
                 all=AsyncMock(return_value=[element]),
                 evaluate_all=AsyncMock(return_value=[link]),
             )
+
+        mock_page.get_by_text = MagicMock(return_value=_no_text_locator())
 
         mock_page.locator = MagicMock(side_effect=mock_locator_oor)
         mock_page.evaluate = AsyncMock(side_effect=[100, 200, 300, 400, 500])
@@ -3291,7 +3332,7 @@ def test_scrape_query_spa_secondary_rescue_uses_active_context(end_marker):
         mock_initial_context.browser = AsyncMock()
 
         mock_rotator = MagicMock(spec=ProxyRotator)
-        mock_rotator.renew.return_value = "http://proxy2:8080"
+        mock_rotator.async_renew = AsyncMock(return_value="http://proxy2:8080")
 
         # Unresolved feed card element to trigger fallback rescue
         card_el = AsyncMock()
@@ -3310,6 +3351,8 @@ def test_scrape_query_spa_secondary_rescue_uses_active_context(end_marker):
                 loc.all.return_value = [card_el, far_el]
                 loc.evaluate_all.return_value = [card_url, far_url]
             return loc
+
+        mock_new_page.get_by_text = MagicMock(return_value=_no_text_locator())
 
         mock_new_page.locator = MagicMock(side_effect=mock_feed_locator)
         mock_new_page.evaluate = AsyncMock(return_value=1000)
@@ -3373,7 +3416,7 @@ def test_scrape_query_spa_secondary_rescue_uses_active_context(end_marker):
             )
 
             # Assert proxy rotation happened and created mock_new_context
-            mock_rotator.renew.assert_called_once()
+            mock_rotator.async_renew.assert_awaited_once()
             mock_create_ctx.assert_awaited_once()
 
             # Assert _process_link was called with context=mock_new_context (active_context)
@@ -3416,3 +3459,113 @@ def test_scraper_range_limit_uses_central_constant():
         is DEFAULT_RANGE_LIMIT
     )
     assert DEFAULT_RANGE_LIMIT == 25000.0
+
+
+def test_spa_text_only_captcha_rotates_context_with_current_proxy():
+    """CAPTCHA detected only via text (URL is not sorry/index) still triggers rotation."""
+
+    async def _run():
+        mock_browser = MagicMock()
+        ctx_1 = MagicMock()
+        ctx_1.browser = mock_browser
+        ctx_1.close = AsyncMock()
+        ctx_1.unroute_all = AsyncMock()
+        ctx_2 = MagicMock()
+        ctx_2.browser = mock_browser
+        ctx_2.close = AsyncMock()
+        ctx_2.unroute_all = AsyncMock()
+
+        page_1 = MagicMock()
+        page_1.url = "https://www.google.com/maps/search/cafe"
+        page_1.goto = AsyncMock()
+        page_1.close = AsyncMock()
+        page_1.is_closed = MagicMock(return_value=False)
+        page_1.get_by_text = MagicMock(
+            return_value=MagicMock(count=AsyncMock(return_value=1))
+        )
+        ctx_1.new_page = AsyncMock(return_value=page_1)
+
+        page_2 = MagicMock()
+        page_2.url = (
+            "https://www.google.com/maps/place/Cafe+Test/data=!8m2!3d21.0!4d105.8"
+        )
+        page_2.goto = AsyncMock()
+        page_2.close = AsyncMock()
+        page_2.is_closed = MagicMock(return_value=False)
+        page_2.content = AsyncMock(return_value="<html></html>")
+        page_2.get_by_text = MagicMock(return_value=_no_text_locator())
+        ctx_2.new_page = AsyncMock(return_value=page_2)
+
+        rotator = MagicMock(spec=ProxyRotator)
+        new_proxy = {"server": "http://b:2"}
+        rotator.async_renew = AsyncMock(return_value=new_proxy)
+        initial_proxy = {"server": "http://a:1"}
+
+        with (
+            patch(
+                "map_miner.scraper._handle_captcha_if_present",
+                AsyncMock(return_value=False),
+            ),
+            patch(
+                "map_miner.scraper._create_browser_context",
+                AsyncMock(return_value=ctx_2),
+            ) as mock_create,
+            patch(
+                "map_miner.scraper.extract_place_data",
+                return_value={"name": "Cafe Test"},
+            ),
+        ):
+            results = await _scrape_query_spa(
+                context=ctx_1,
+                query="cafe",
+                geo_coordinates=Point(21.0, 105.8),
+                zoom=16,
+                proxy_rotator=rotator,
+                proxy=cast(Any, initial_proxy),
+                max_captcha_retries=2,
+            )
+
+        assert len(results) == 1
+        rotator.async_renew.assert_awaited_once_with(current_proxy=initial_proxy)
+        assert mock_create.await_args is not None
+        assert mock_create.await_args.kwargs["proxy"] == new_proxy
+        page_1.close.assert_awaited()
+
+    asyncio.run(_run())
+
+
+def test_static_cache_write_is_atomic_and_leaves_no_tmp(tmp_path):
+    async def _run():
+        url = "https://www.google.com/maps/_/js/k=maps.m.en.js"
+        route = make_mock_route(url)
+        response = AsyncMock()
+        response.status = 200
+        response.body = AsyncMock(return_value=b"full-body")
+        route.fetch = AsyncMock(return_value=response)
+
+        await _global_route_handler(route, static_cache_dir=tmp_path)
+
+        cache_key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        assert (tmp_path / cache_key).read_bytes() == b"full-body"
+        assert [p.name for p in tmp_path.iterdir()] == [cache_key]
+        route.fulfill.assert_awaited_once_with(response=response)
+
+    asyncio.run(_run())
+
+
+def test_static_cache_replace_failure_cleans_tmp_and_still_fulfills(tmp_path):
+    async def _run():
+        url = "https://www.google.com/maps/_/js/k=maps.m.en.js"
+        route = make_mock_route(url)
+        response = AsyncMock()
+        response.status = 200
+        response.body = AsyncMock(return_value=b"full-body")
+        route.fetch = AsyncMock(return_value=response)
+
+        with patch("map_miner.scraper.os.replace", side_effect=OSError("boom")):
+            await _global_route_handler(route, static_cache_dir=tmp_path)
+
+        assert list(tmp_path.iterdir()) == []
+        route.fulfill.assert_awaited_once_with(response=response)
+
+    asyncio.run(_run())

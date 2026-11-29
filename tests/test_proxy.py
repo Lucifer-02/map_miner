@@ -347,3 +347,90 @@ def test_default_proxy_bypass_domains():
         DEFAULT_PROXY_BYPASS
         == "maps.gstatic.com,*.gstatic.com,fonts.googleapis.com,fonts.gstatic.com,apis.google.com,ssl.gstatic.com"
     )
+
+
+def test_renew_skips_proxy_that_was_just_blocked():
+    rotator = ProxyRotator(["http://a:1", "http://b:2"])
+    current = rotator.get()
+    rotator.get()
+    assert current is not None
+    renewed = rotator.renew(current_proxy=current)
+    assert renewed is not None
+    assert renewed["server"] == "http://b:2"
+
+
+def test_renew_single_proxy_pool_returns_same_proxy():
+    rotator = ProxyRotator(["http://a:1"])
+    current = rotator.get()
+    renewed = rotator.renew(current_proxy=current)
+    assert renewed is not None
+    assert renewed["server"] == "http://a:1"
+
+
+def test_async_renew_skips_proxy_that_was_just_blocked():
+    rotator = ProxyRotator(["http://a:1", "http://b:2"])
+    current = rotator.get()
+    rotator.get()
+    renewed = asyncio.run(rotator.async_renew(current_proxy=current))
+    assert renewed is not None
+    assert renewed["server"] == "http://b:2"
+
+
+def test_async_renew_tor_runs_pool_logic_on_loop_and_only_network_in_thread():
+    rotator = ProxyRotator("socks5://127.0.0.1:9050")
+    calls: list[dict[str, Any]] = []
+
+    def fake_control(**kwargs: Any) -> bool:
+        calls.append(kwargs)
+        return True
+
+    async def _run():
+        with (
+            patch("map_miner.proxy.renew_tor_circuit_control", fake_control),
+            patch.object(rotator, "renew") as mock_renew,
+        ):
+            result = await rotator.async_renew(min_cooldown=3.0)
+            mock_renew.assert_not_called()
+        return result
+
+    result = asyncio.run(_run())
+    assert calls == [{"min_cooldown": 3.0}]
+    assert result is not None
+    assert result["server"] == "socks5://127.0.0.1:9050"
+    assert rotator._proxies[0] == result
+
+
+def test_renew_tor_circuit_control_concurrent_single_connection():
+    import threading
+    import time as _time
+
+    import map_miner.proxy as proxy_mod
+
+    started = threading.Barrier(2)
+    results: list[bool] = []
+
+    with (
+        patch.object(proxy_mod, "_last_tor_renew_time", 0.0),
+        patch("socket.create_connection") as mock_conn,
+    ):
+        mock_sock = MagicMock()
+        mock_sock.recv.side_effect = [b"250 OK\r\n", b"250 OK\r\n"] * 2
+
+        def slow_connect(*args: Any, **kwargs: Any) -> MagicMock:
+            _time.sleep(0.2)
+            return mock_conn.return_value
+
+        mock_conn.side_effect = slow_connect
+        mock_conn.return_value.__enter__.return_value = mock_sock
+
+        def worker() -> None:
+            started.wait()
+            results.append(renew_tor_circuit_control(min_cooldown=60.0))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert mock_conn.call_count == 1
+        assert results == [True, True]

@@ -51,9 +51,13 @@ def renew_tor_circuit_control(
         bool: True if authenticated and SIGNAL NEWNYM accepted (250 OK) or within cooldown, False otherwise.
     """
     global _last_tor_renew_time
-    now = time.monotonic()
 
+    auth_cmd = f'AUTHENTICATE "{password}"\r\n'.encode("ascii")
+    signal_cmd = b"SIGNAL NEWNYM\r\n"
+    # Hold the lock across cooldown check, command and timestamp update so that
+    # concurrent callers cannot all pass the cooldown check and send NEWNYM.
     with _tor_renew_lock:
+        now = time.monotonic()
         if now - _last_tor_renew_time < min_cooldown:
             logger.debug(
                 "Tor circuit renewal skipped: within cooldown (%.1fs < %.1fs).",
@@ -62,35 +66,38 @@ def renew_tor_circuit_control(
             )
             return True
 
-    auth_cmd = f'AUTHENTICATE "{password}"\r\n'.encode("ascii")
-    signal_cmd = b"SIGNAL NEWNYM\r\n"
-    try:
-        with socket.create_connection((host, port), timeout=2.0) as s:
-            s.sendall(auth_cmd)
-            resp = s.recv(1024).decode("ascii", errors="ignore")
-            if not resp.startswith("250"):
-                logger.debug("Tor ControlPort AUTHENTICATE failed: %s", resp.strip())
-                return False
+        try:
+            with socket.create_connection((host, port), timeout=2.0) as s:
+                s.sendall(auth_cmd)
+                resp = s.recv(1024).decode("ascii", errors="ignore")
+                if not resp.startswith("250"):
+                    logger.debug(
+                        "Tor ControlPort AUTHENTICATE failed: %s", resp.strip()
+                    )
+                    return False
 
-            s.sendall(signal_cmd)
-            resp = s.recv(1024).decode("ascii", errors="ignore")
-            if not resp.startswith("250"):
-                logger.debug("Tor ControlPort SIGNAL NEWNYM failed: %s", resp.strip())
-                return False
+                s.sendall(signal_cmd)
+                resp = s.recv(1024).decode("ascii", errors="ignore")
+                if not resp.startswith("250"):
+                    logger.debug(
+                        "Tor ControlPort SIGNAL NEWNYM failed: %s", resp.strip()
+                    )
+                    return False
 
-            try:
-                s.sendall(b"QUIT\r\n")
-            except OSError:
-                pass
+                try:
+                    s.sendall(b"QUIT\r\n")
+                except OSError:
+                    pass
 
-            with _tor_renew_lock:
                 _last_tor_renew_time = time.monotonic()
 
             logger.info("🔄 Tor circuit renewed via ControlPort (%s:%d).", host, port)
             return True
-    except (OSError, TimeoutError) as e:
-        logger.debug("Could not connect to Tor ControlPort %s:%d: %s", host, port, e)
-        return False
+        except (OSError, TimeoutError) as e:
+            logger.debug(
+                "Could not connect to Tor ControlPort %s:%d: %s", host, port, e
+            )
+            return False
 
 
 async def async_renew_tor_circuit_control(
@@ -219,27 +226,46 @@ class ProxyRotator:
         Returns:
             ProxySettings | None: The renewed or next proxy configuration.
         """
+        is_tor, target = self._resolve_tor_target(current_proxy)
+        if is_tor:
+            renew_tor_circuit_control(min_cooldown=min_cooldown)
+            return self._apply_tor_proxy(target)
+        return self._next_non_tor(current_proxy)
+
+    def _resolve_tor_target(
+        self, current_proxy: ProxySettings | None
+    ) -> tuple[bool, ProxySettings | None]:
         target = current_proxy
         if target is None and self._proxies:
             target = self._proxies[self._index % len(self._proxies)]
-
         server = target.get("server", "") if target else ""
         is_tor = "127.0.0.1:9050" in server or "localhost:9050" in server
+        return is_tor, target
 
-        if is_tor:
-            renew_tor_circuit_control(min_cooldown=min_cooldown)
-            bypass = (target.get("bypass") if target else None) or DEFAULT_PROXY_BYPASS
-            new_proxy = get_tor_rotating_proxy(
-                server=server or "socks5://127.0.0.1:9050", bypass=bypass
-            )
-            if self._proxies:
-                for idx, p in enumerate(self._proxies):
-                    p_server = p.get("server", "")
-                    if "127.0.0.1:9050" in p_server or "localhost:9050" in p_server:
-                        self._proxies[idx] = new_proxy
-                        break
-            return new_proxy
+    def _apply_tor_proxy(self, target: ProxySettings | None) -> ProxySettings:
+        server = target.get("server", "") if target else ""
+        bypass = (target.get("bypass") if target else None) or DEFAULT_PROXY_BYPASS
+        new_proxy = get_tor_rotating_proxy(
+            server=server or "socks5://127.0.0.1:9050", bypass=bypass
+        )
+        for idx, p in enumerate(self._proxies):
+            p_server = p.get("server", "")
+            if "127.0.0.1:9050" in p_server or "localhost:9050" in p_server:
+                self._proxies[idx] = new_proxy
+                break
+        return new_proxy
 
+    def _next_non_tor(
+        self, current_proxy: ProxySettings | None
+    ) -> ProxySettings | None:
+        """Next round-robin proxy, skipping the proxy that was just in use."""
+        if current_proxy is None or len(self._proxies) <= 1:
+            return self.get()
+        current_server = current_proxy.get("server")
+        for _ in range(len(self._proxies)):
+            candidate = self.get()
+            if candidate is not None and candidate.get("server") != current_server:
+                return candidate
         return self.get()
 
     async def async_renew(
@@ -247,10 +273,18 @@ class ProxyRotator:
         current_proxy: ProxySettings | None = None,
         min_cooldown: float = DEFAULT_TOR_RENEW_COOLDOWN,
     ) -> ProxySettings | None:
-        """Asynchronously renews or rotates proxy."""
-        return await asyncio.to_thread(
-            self.renew, current_proxy=current_proxy, min_cooldown=min_cooldown
-        )
+        """Asynchronously renews or rotates proxy.
+
+        Proxy selection and pool mutation run on the event loop; only the blocking
+        Tor ControlPort call is offloaded to a worker thread.
+        """
+        is_tor, target = self._resolve_tor_target(current_proxy)
+        if is_tor:
+            await asyncio.to_thread(
+                renew_tor_circuit_control, min_cooldown=min_cooldown
+            )
+            return self._apply_tor_proxy(target)
+        return self._next_non_tor(current_proxy)
 
 
 __all__ = [
