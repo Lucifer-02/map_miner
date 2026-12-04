@@ -4,8 +4,9 @@ import logging
 import os
 import random
 import re
+import secrets
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -16,6 +17,7 @@ from playwright.async_api import (
     Browser,
     BrowserContext,
     Page,
+    ProxySettings,
     Route,
     async_playwright,
 )
@@ -160,6 +162,23 @@ NO_RESULTS_TEXT_PATTERNS: tuple[str, ...] = (
 _CONTEXT_CLEANUP_TIMEOUT = 5.0
 
 
+def _write_cache_atomic(cache_dir: Path, cache_key: str, body: bytes) -> None:
+    """Writes body to cache_dir/cache_key via temp file + os.replace.
+
+    Raises OSError on failure after removing the temp file.
+    """
+    cache_file = cache_dir / cache_key
+    tmp = cache_dir / f".{cache_key}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(body)
+            fh.flush()
+        os.replace(tmp, cache_file)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 async def _global_route_handler(
     route: Route,
     static_cache_dir: Path = Path(".cache") / "static_assets",
@@ -232,7 +251,7 @@ async def _global_route_handler(
                     body = await response.body()
                     try:
                         static_cache_dir.mkdir(parents=True, exist_ok=True)
-                        cache_file.write_bytes(body)
+                        _write_cache_atomic(static_cache_dir, cache_key, body)
                     except OSError:
                         pass
             except asyncio.CancelledError:
@@ -538,23 +557,26 @@ async def _pass_consent(page: Page, dismiss_delay: float = 1.0) -> bool:
     return False
 
 
+async def _is_captcha_page(page: Page) -> bool:
+    """Returns True if the page is a Google CAPTCHA / unusual-traffic page."""
+    if "sorry/index" in page.url:
+        return True
+    try:
+        loc = page.get_by_text("Our systems have detected unusual traffic")
+        if asyncio.iscoroutine(loc):
+            loc = await loc
+        return (await loc.count()) > 0
+    except PlaywrightError:
+        return False
+
+
 async def _handle_captcha_if_present(
     page: Page,
     context_label: str = "",
     timeout: float = 85.0,
 ) -> bool:
     """Detects and attempts to solve reCAPTCHA if encountered."""
-    is_captcha = "sorry/index" in page.url
-    if not is_captcha:
-        try:
-            loc = page.locator('text="Our systems have detected unusual traffic"')
-            if asyncio.iscoroutine(loc):
-                loc = await loc
-            is_captcha = (await loc.count()) > 0
-        except PlaywrightError:
-            pass
-
-    if is_captcha:
+    if await _is_captcha_page(page):
         tag = f" ({context_label})" if context_label else ""
         logger.warning("🚨 CAPTCHA detected%s!", tag)
         solver = RecaptchaSolver(page)
@@ -671,7 +693,7 @@ async def _is_no_results_page(page: Page) -> bool:
 
     for pattern in NO_RESULTS_TEXT_PATTERNS:
         try:
-            loc = page.locator(f'text="{pattern}"')
+            loc = page.get_by_text(pattern)
             if asyncio.iscoroutine(loc):
                 loc = await loc
             if await loc.count() > 0 and await loc.first.is_visible():
@@ -746,6 +768,7 @@ async def _scrape_query_spa(
     fields: Sequence[str] | set[str] | None = None,
     range_limit: float = DEFAULT_RANGE_LIMIT,
     proxy_rotator: ProxyRotator | None = None,
+    proxy: ProxySettings | None = None,
     max_captcha_retries: int = 2,
     query_timeout: float = 300.0,
     preview_timeout: float = 10000,
@@ -795,6 +818,7 @@ async def _scrape_query_spa(
             may be returned before closer ones, so results are not strictly monotonic by distance.
             range_limit filters out places exceeding this radius (early drop).
         proxy_rotator (ProxyRotator | None, optional): Proxy rotator to renew proxy on CAPTCHA.
+        proxy (ProxySettings | None, optional): Proxy the initial context was created with.
         max_captcha_retries (int, optional): Max retries on CAPTCHA sorry page.
         query_timeout (float): Maximum seconds allowed for this query.
         preview_timeout (float | int, optional): Maximum timeout in ms (or seconds if < 1000)
@@ -827,6 +851,7 @@ async def _scrape_query_spa(
         list[dict[str, Any]]: List of place dictionaries.
     """
     active_context = context
+    active_proxy = proxy
     created_contexts: list[BrowserContext] = []
     results: list[dict[str, Any]] = (
         results_collector if results_collector is not None else []
@@ -990,18 +1015,14 @@ async def _scrape_query_spa(
             if "consent" in search_page.url:
                 await _pass_consent(search_page)
 
-            is_blocked = False
-            try:
-                captcha_solved = await _handle_captcha_if_present(
-                    search_page,
-                    context_label="spa_search",
-                    timeout=captcha_timeout,
-                )
-            except RecaptchaBlockedError:
-                captcha_solved = False
-                is_blocked = True
+            captcha_detected = await _is_captcha_page(search_page)
+            captcha_solved = await _handle_captcha_if_present(
+                search_page,
+                context_label="spa_search",
+                timeout=captcha_timeout,
+            )
 
-            if ("sorry/index" in search_page.url or is_blocked) and not captcha_solved:
+            if captcha_detected and not captcha_solved:
                 if captcha_attempt < max_captcha_retries:
                     logger.warning(
                         "CAPTCHA blocked/unsolved on sorry page (attempt %d/%d). "
@@ -1012,7 +1033,12 @@ async def _scrape_query_spa(
                     await _safe_close_page(search_page)
                     search_page = None
 
-                    new_proxy = proxy_rotator.renew() if proxy_rotator else None
+                    new_proxy = (
+                        await proxy_rotator.async_renew(current_proxy=active_proxy)
+                        if proxy_rotator
+                        else None
+                    )
+                    active_proxy = new_proxy
                     browser = active_context.browser
                     if browser is not None:
                         new_context = await _create_browser_context(
@@ -1632,9 +1658,17 @@ async def _stagger_query_start(
     idx: int,
     query: str,
     stagger_delay: tuple[float, float] | list[float] | float | None,
+    *,
+    wave_size: int | None = None,
 ) -> None:
-    """Delay later query launches before they acquire the query semaphore."""
+    """Delay later query launches before they acquire the query semaphore.
+
+    With ``wave_size``, only queries of the initial wave (``0 < idx < wave_size``)
+    are delayed; later queries wait for a semaphore slot instead.
+    """
     if stagger_delay is None or idx <= 0:
+        return
+    if wave_size is not None and idx >= wave_size:
         return
     if isinstance(stagger_delay, (tuple, list)):
         s_min, s_max = float(stagger_delay[0]), float(stagger_delay[1])
@@ -1664,7 +1698,7 @@ async def _gather_tasks[T](
 
 
 async def scrape_google_maps(
-    queries: set[str],
+    queries: Iterable[str],
     geo_coordinates: Point,
     zoom: float,
     proxy: _ProxyInput = None,
@@ -1695,7 +1729,12 @@ async def scrape_google_maps(
     """Scrapes Google Maps for places using SPA navigation.
 
     Args:
-        queries (set[str]): Search queries (e.g. {"cafe", "restaurant"}).
+        queries (Iterable[str]): Search queries (e.g. {"cafe", "restaurant"}); any
+            iterable of non-empty strings (set, list, tuple). A bare str or bytes is
+            rejected. Duplicates are removed preserving order. Underscores are replaced
+            with spaces in the search string only ("a_b" searches "a b"); result rows
+            keep the original query. If several distinct queries map to the same search
+            string, a warning is logged and all of them still run.
         geo_coordinates (Point): Center coordinates for search.
         zoom (float): Map zoom level.
         proxy (ProxySettings | Sequence[ProxySettings] | str | Sequence[str] | None, optional): Single proxy
@@ -1704,7 +1743,7 @@ async def scrape_google_maps(
             dropped via range_limit (early drop) do not count toward this limit.
         lang (str, optional): Language code for Google Maps.
         headless (bool, optional): Whether to run headless browser.
-        n_semaphore (int, optional): Maximum concurrent queries.
+        n_semaphore (int, optional): Maximum concurrent queries (integer >= 1, not bool).
         fields (Sequence[str] | set[str], optional): Selected place fields to extract.
             The original query is always included as a top-level column.
         flatten (bool, optional): Whether to flatten all fields into individual columns.
@@ -1722,7 +1761,9 @@ async def scrape_google_maps(
         preview_timeout (float | int, optional): Maximum timeout in ms (or seconds if < 1000)
             waiting for SPA place preview XHR response.
         stagger_delay (tuple[float, float] | float, optional): Delay range (min, max) in
-            seconds to stagger the initial launch of concurrent queries. Set to 0 to disable.
+            seconds to stagger the initial launch of concurrent queries. Applies only to the
+            first n_semaphore queries; later queries start as soon as a slot is free.
+            Set to 0 to disable.
         navigation_timeout (int, optional): Maximum navigation timeout in ms for pages.
         captcha_timeout (float, optional): Maximum timeout in seconds for reCAPTCHA solving.
         max_captcha_retries (int, optional): Maximum proxy rotation retries upon encountering CAPTCHA.
@@ -1746,11 +1787,45 @@ async def scrape_google_maps(
             multiple queries have one row per query, with its original string.
 
     Raises:
+        TypeError: If queries is a str/bytes or contains a non-str item.
+        ValueError: If a query is empty/whitespace, or n_semaphore is a bool,
+            not an int, or less than 1.
         RuntimeError: If Playwright cannot find the Chromium executable. Install
             it with `uv run playwright install chromium` before scraping.
     """
+    if isinstance(queries, (str, bytes)):
+        raise TypeError(
+            'queries must be an iterable of strings such as {"cafe"}, '
+            f"not a bare {type(queries).__name__}."
+        )
+    raw_queries = list(queries)
+    for item in raw_queries:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"queries must contain only str items, got {type(item).__name__}."
+            )
+        if not item.strip():
+            raise ValueError("queries must not contain empty or whitespace strings.")
+    if (
+        isinstance(n_semaphore, bool)
+        or not isinstance(n_semaphore, int)
+        or n_semaphore < 1
+    ):
+        raise ValueError(f"n_semaphore must be an integer >= 1, got {n_semaphore!r}.")
+
     results: list[dict[str, Any]] = []
-    query_list = list(queries)
+    query_list = list(dict.fromkeys(raw_queries))
+    search_groups: dict[str, list[str]] = {}
+    for item in query_list:
+        search_groups.setdefault(item.replace("_", " "), []).append(item)
+    for search_text, originals in search_groups.items():
+        if len(originals) > 1:
+            logger.warning(
+                "Queries %s map to the same search string %r after replacing "
+                "underscores; all will run.",
+                originals,
+                search_text,
+            )
     query_issues: dict[str, list[str]] = (
         {query: [] for query in query_list} if on_query_incomplete is not None else {}
     )
@@ -1792,7 +1867,7 @@ async def scrape_google_maps(
             )
 
             async def run_spa_query(idx: int, q: str) -> list[dict[str, Any]]:
-                await _stagger_query_start(idx, q, stagger_delay)
+                await _stagger_query_start(idx, q, stagger_delay, wave_size=n_semaphore)
 
                 async with query_semaphore:
                     issues = query_issues.get(q)
@@ -1817,6 +1892,7 @@ async def scrape_google_maps(
                             fields=extraction_fields,
                             range_limit=range_limit,
                             proxy_rotator=proxy_rotator,
+                            proxy=allocated_proxy,
                             max_captcha_retries=max_captcha_retries,
                             query_timeout=query_timeout,
                             preview_timeout=preview_timeout,

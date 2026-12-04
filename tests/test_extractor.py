@@ -59,6 +59,42 @@ def test_parse_address_string_fallback():
     assert res["postal_code"] == "100000"
 
 
+def test_parse_address_string_fallback_single_part_has_no_city():
+    res = parse_address_string_fallback("36 P. Lý Thường Kiệt")
+    assert all(v is None for v in res.values())
+
+
+def test_parse_address_string_fallback_five_parts_from_right():
+    res = parse_address_string_fallback(
+        "Số 1 Ngõ 2, Phố Huế, Phường Hàng Bài, Quận Hoàn Kiếm, Hà Nội"
+    )
+    assert res["street"] == "Số 1 Ngõ 2, Phố Huế"
+    assert res["sublocality"] == "Phường Hàng Bài"
+    assert res["district"] == "Quận Hoàn Kiếm"
+    assert res["city"] == "Hà Nội"
+
+
+def test_parse_address_string_fallback_postal_code_in_three_parts():
+    res = parse_address_string_fallback("12 Tran Phu, Ha Dong, Ha Noi 100000")
+    assert res["city"] == "Ha Noi"
+    assert res["postal_code"] == "100000"
+
+
+def test_extract_feed_item_dom_single_part_address_has_no_city():
+    card_html = """
+    <div class="Nv2PK THOPZb">
+        <a class="hfpxzc" href="https://www.google.com/maps/place/X/data=!3d10.77!4d106.69" aria-label="Quán X"></a>
+        <div class="qBF1Pd fontHeadlineSmall">Quán X</div>
+        <div class="W4Efsd">
+            <span>36 P. Lý Thường Kiệt</span>
+        </div>
+    </div>
+    """
+    data = extract_feed_item_dom(card_html)
+    assert data.get("address") == "36 P. Lý Thường Kiệt"
+    assert "city" not in data
+
+
 def test_parse_dom_from_html():
     html = """
     <html>

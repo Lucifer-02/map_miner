@@ -24,6 +24,14 @@ class Card:
     changed_before_click: bool = False
 
 
+def _no_text_locator() -> MagicMock:
+    """Locator mock for get_by_text that matches nothing."""
+    loc = MagicMock()
+    loc.count = AsyncMock(return_value=0)
+    loc.first.is_visible = AsyncMock(return_value=False)
+    return loc
+
+
 def preview(
     name: str | None = None,
     place_id: str | None = None,
@@ -58,6 +66,7 @@ def make_context(cards: list[Card]) -> tuple[AsyncMock, AsyncMock]:
     feed = AsyncMock()
     feed.all.return_value = [locator(card) for card in cards]
     feed.evaluate_all.return_value = [card.link for card in cards]
+    page.get_by_text = MagicMock(return_value=_no_text_locator())
     page.locator = MagicMock(return_value=feed)
     responses = iter(cards)
 

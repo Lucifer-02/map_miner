@@ -6,6 +6,8 @@
 
 Hàm công khai chính là [`scrape_google_maps`](src/map_miner/scraper.py). Đầu vào bắt buộc gồm tập từ khóa `queries`, tâm tìm kiếm `geo_coordinates: geopy.point.Point` và `zoom`. Mỗi từ khóa được xử lý độc lập. `max_places` giới hạn số địa điểm hợp lệ theo ID địa điểm nếu có, hoặc theo URL, trong mỗi từ khóa.
 
+`queries` nhận mọi iterable chuỗi không rỗng (không nhận `str`/`bytes` đơn lẻ, sẽ gây `TypeError`; chuỗi rỗng gây `ValueError`) và được khử trùng lặp giữ thứ tự. Khi tìm kiếm, `_` trong từ khóa được đổi thành khoảng trắng (`"a_b"` tìm `"a b"`), còn cột `query` giữ từ khóa gốc; nếu nhiều từ khóa gốc khác nhau cho cùng chuỗi tìm kiếm, scraper ghi một cảnh báo cho mỗi nhóm và vẫn chạy tất cả. `n_semaphore` phải là số nguyên >= 1, và `stagger_delay` chỉ áp cho `n_semaphore` từ khóa đầu.
+
 ```python
 import asyncio
 from geopy.point import Point

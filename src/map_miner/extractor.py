@@ -434,26 +434,30 @@ def parse_address_string_fallback(address_str: str) -> dict[str, str | None]:
     ]:
         parts = parts[:-1]
 
+    if not parts:
+        return res
+
+    # Single fragment is ambiguous (often just a street): do not guess a city.
+    if len(parts) == 1:
+        return res
+
+    city_candidate = parts[-1]
+    zip_m = re.search(r"\b(\d{5,6})\b", city_candidate)
+    if zip_m:
+        res["postal_code"] = zip_m.group(1)
+        city_candidate = city_candidate.replace(zip_m.group(1), "").strip()
+    res["city"] = city_candidate if city_candidate else None
+
     if len(parts) >= 4:
-        res["street"] = parts[0]
-        res["sublocality"] = parts[1]
-        res["district"] = parts[2]
-        city_candidate = parts[3]
-        zip_m = re.search(r"\b(\d{5,6})\b", city_candidate)
-        if zip_m:
-            res["postal_code"] = zip_m.group(1)
-            city_candidate = city_candidate.replace(zip_m.group(1), "").strip()
-        res["city"] = city_candidate if city_candidate else None
+        res["district"] = parts[-2]
+        res["sublocality"] = parts[-3]
+        res["street"] = ", ".join(parts[:-3])
     elif len(parts) == 3:
         res["street"] = parts[0]
         res["district"] = parts[1]
-        res["city"] = parts[2]
-    elif len(parts) == 2:
+    else:
         # e.g. "Ha Dong, Ha Noi"
         res["district"] = parts[0]
-        res["city"] = parts[1]
-    elif len(parts) == 1:
-        res["city"] = parts[0]
     return res
 
 

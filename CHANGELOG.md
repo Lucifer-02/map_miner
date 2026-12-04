@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Địa chỉ một phần (ví dụ tên đường) không còn bị gán nhầm làm `city`; địa chỉ từ 4 phần trở lên được tách từ phải sang trái nên `city`, `district`, `sublocality` đúng ở địa chỉ dài.
+- Phát hiện CAPTCHA và trang không có kết quả bằng text nay khớp theo chuỗi con (`get_by_text`) thay vì khớp chính xác, nên bắt được câu đầy đủ của Google; vòng thử lại CAPTCHA không còn nhánh chết.
+- `ProxyRotator.renew` không còn trả lại đúng proxy vừa bị chặn khi truyền `current_proxy`, và scraper truyền proxy hiện tại khi xoay context.
+- Gia hạn Tor trong scraper không còn chặn event loop; chỉ lời gọi ControlPort chạy trong thread, và `renew_tor_circuit_control` giữ khóa suốt kiểm tra cooldown để tránh nhiều luồng cùng gửi NEWNYM.
+- `scrape_google_maps` kiểm tra đầu vào trước khi khởi chạy Playwright: `queries` là `str`/`bytes` hoặc có phần tử không phải chuỗi gây `TypeError`, chuỗi rỗng gây `ValueError`; `n_semaphore` không phải số nguyên >= 1 (kể cả `bool`) gây `ValueError` thay vì treo vĩnh viễn.
+- Từ khóa trùng được khử trùng lặp giữ thứ tự, không còn chạy hai task cho cùng một từ khóa.
+- Cảnh báo một lần cho mỗi nhóm từ khóa khác nhau nhưng trùng chuỗi tìm kiếm sau khi đổi `_` thành khoảng trắng (hành vi đổi `_` được giữ và ghi tài liệu).
+- `stagger_delay` chỉ áp cho `n_semaphore` truy vấn đầu; các truy vấn sau khởi chạy ngay khi có slot thay vì chờ `idx × delay`.
+- Cache tài nguyên tĩnh ghi qua file tạm rồi `os.replace`, tránh đọc file cụt hoặc để lại file hỏng khi tiến trình bị dừng giữa chừng.
+
 ## [0.5.0] - 2026-11-21
 
 ### Removed
