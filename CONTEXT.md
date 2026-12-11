@@ -1,6 +1,6 @@
 # Bối cảnh kỹ thuật: map_miner
 
-`map_miner` 0.5.0 là thư viện Python 3.12+ thu thập địa điểm từ Google Maps bằng Playwright bất đồng bộ và trả về `polars.DataFrame`. Lịch sử thay đổi nằm trong [CHANGELOG.md](CHANGELOG.md).
+`map_miner` 0.5.1 là thư viện Python 3.12+ thu thập địa điểm từ Google Maps bằng Playwright bất đồng bộ và trả về `polars.DataFrame`. Lịch sử thay đổi nằm trong [CHANGELOG.md](CHANGELOG.md).
 
 ## Điểm vào và luồng dữ liệu
 

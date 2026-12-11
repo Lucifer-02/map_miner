@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-11
+
 ### Fixed
 
 - Địa chỉ một phần (ví dụ tên đường) không còn bị gán nhầm làm `city`; địa chỉ từ 4 phần trở lên được tách từ phải sang trái nên `city`, `district`, `sublocality` đúng ở địa chỉ dài.
